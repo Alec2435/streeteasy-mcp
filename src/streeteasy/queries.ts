@@ -70,6 +70,8 @@ const MAX_PAGE = 100_000;
 const MAX_PER_PAGE = 100;
 const MAX_RANGE_VALUE = 10_000_000;
 const MAX_DATE_LENGTH = 64;
+const MAX_GQL_DEPTH = 12;
+const MAX_GQL_OBJECT_KEYS = 100;
 
 const VALID_AREA_CODES = new Set<number>(Object.values(Areas));
 const VALID_AMENITIES = new Set<string>(Object.values(Amenities));
@@ -138,7 +140,19 @@ function assertRange(value: NumberRange, label: string, integer = false): void {
  * variables (it expects raw GraphQL enum tokens). This mirrors how the
  * StreetEasy frontend calls the API.
  */
-export function gqlValue(value: unknown, opts: { enum?: boolean } = {}): string {
+interface GqlSerializationState {
+  depth: number;
+  seen: WeakSet<object>;
+}
+
+function serializeGqlValue(
+  value: unknown,
+  opts: { enum?: boolean },
+  state: GqlSerializationState,
+): string {
+  if (state.depth > MAX_GQL_DEPTH) {
+    throw new Error(`GraphQL values may be nested at most ${MAX_GQL_DEPTH} levels`);
+  }
   if (value === null || value === undefined) return "null";
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
@@ -151,7 +165,20 @@ export function gqlValue(value: unknown, opts: { enum?: boolean } = {}): string 
     if (value.length > MAX_GQL_ARRAY_LENGTH) {
       throw new Error(`GraphQL arrays may contain at most ${MAX_GQL_ARRAY_LENGTH} values`);
     }
-    return `[${value.map((v) => gqlValue(v, opts)).join(", ")}]`;
+    if (state.seen.has(value)) throw new Error("GraphQL values must not contain cycles");
+    state.seen.add(value);
+    try {
+      return `[${value
+        .map((item) =>
+          serializeGqlValue(item, opts, {
+            depth: state.depth + 1,
+            seen: state.seen,
+          }),
+        )
+        .join(", ")}]`;
+    } finally {
+      state.seen.delete(value);
+    }
   }
   if (typeof value === "string") {
     assertBoundedString(value, "GraphQL string");
@@ -170,15 +197,30 @@ export function gqlValue(value: unknown, opts: { enum?: boolean } = {}): string 
     if (value === null || Array.isArray(value)) {
       throw new Error("GraphQL object must be a non-null record");
     }
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, v]) => v !== undefined)
+    if (state.seen.has(value)) throw new Error("GraphQL values must not contain cycles");
+    const entries = Object.entries(value as Record<string, unknown>).filter(
+      ([, item]) => item !== undefined,
+    );
+    if (entries.length > MAX_GQL_OBJECT_KEYS) {
+      throw new Error(`GraphQL objects may contain at most ${MAX_GQL_OBJECT_KEYS} fields`);
+    }
+    state.seen.add(value);
+    try {
+      return `{ ${entries
       .map(([k, v]) => {
         if (!GRAPHQL_NAME_RE.test(k)) throw new Error(`Invalid GraphQL field name: ${k}`);
-        return `${k}: ${gqlValue(v)}`;
-      });
-    return `{ ${entries.join(", ")} }`;
+        return `${k}: ${serializeGqlValue(v, {}, { depth: state.depth + 1, seen: state.seen })}`;
+      })
+      .join(", ")} }`;
+    } finally {
+      state.seen.delete(value);
+    }
   }
   throw new Error(`Unsupported type for GraphQL serialization: ${typeof value}`);
+}
+
+export function gqlValue(value: unknown, opts: { enum?: boolean } = {}): string {
+  return serializeGqlValue(value, opts, { depth: 0, seen: new WeakSet<object>() });
 }
 
 function gqlNumberRange(r: NumberRange | undefined): string | null {

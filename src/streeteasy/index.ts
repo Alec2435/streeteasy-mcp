@@ -15,6 +15,9 @@ export const STREETEASY_ENDPOINT = "https://api-v6.streeteasy.com/";
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MIN_REQUEST_INTERVAL_MS = 250;
+export const MAX_REQUEST_BYTES = 256 * 1024;
+export const MAX_PENDING_REQUESTS = 4;
+const LISTING_ID_RE = /^[1-9]\d{0,11}$/;
 
 type FetchImplementation = typeof globalThis.fetch;
 
@@ -104,6 +107,7 @@ export class StreetEasyClient {
   private readonly minRequestIntervalMs: number;
   private lastRequestStartedAt = 0;
   private requestTail: Promise<void> = Promise.resolve();
+  private pendingRequests = 0;
 
   constructor(config: StreetEasyConfig = {}) {
     const fetchImplementation =
@@ -136,6 +140,10 @@ export class StreetEasyClient {
     document: string,
     variables?: Variables,
   ): Promise<TData> {
+    if (this.pendingRequests >= MAX_PENDING_REQUESTS) {
+      throw new Error(`request queue is full (maximum ${MAX_PENDING_REQUESTS})`);
+    }
+    this.pendingRequests += 1;
     let release!: () => void;
     const previous = this.requestTail;
     this.requestTail = new Promise<void>((resolve) => {
@@ -154,6 +162,7 @@ export class StreetEasyClient {
       throw new Error(`StreetEasy GraphQL Error: ${message}`);
     } finally {
       release();
+      this.pendingRequests -= 1;
     }
   }
 
@@ -161,12 +170,16 @@ export class StreetEasyClient {
     document: string,
     variables?: Variables,
   ): Promise<TData> {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     const payload =
       variables === undefined
         ? { query: document }
         : { query: document, variables };
+    const requestBody = JSON.stringify(payload);
+    if (new TextEncoder().encode(requestBody).byteLength > MAX_REQUEST_BYTES) {
+      throw new Error(`request exceeds the ${MAX_REQUEST_BYTES}-byte limit`);
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
       const response = await this.fetch(STREETEASY_ENDPOINT, {
@@ -176,20 +189,18 @@ export class StreetEasyClient {
           "Content-Type": "application/json",
           "User-Agent": "streeteasy-mcp/0.1.0 (local stdio)",
         },
-        body: JSON.stringify(payload),
+        body: requestBody,
         signal: controller.signal,
       });
 
-      const body = await readResponseBody(response, this.maxResponseBytes);
+      const responseBody = await readResponseBody(response, this.maxResponseBytes);
       if (!response.ok) {
-        throw new Error(
-          `HTTP ${response.status}: ${body.slice(0, 512) || response.statusText}`,
-        );
+        throw new Error(`HTTP ${response.status}`);
       }
 
       let result: QueryResponse<TData>;
       try {
-        result = JSON.parse(body) as QueryResponse<TData>;
+        result = JSON.parse(responseBody) as QueryResponse<TData>;
       } catch {
         throw new Error("response was not valid JSON");
       }
@@ -197,7 +208,7 @@ export class StreetEasyClient {
         throw new Error("response was not a GraphQL object");
       }
       if (result.errors && result.errors.length > 0) {
-        throw new Error(result.errors.map((error) => error.message).join("; "));
+        throw new Error(`upstream returned ${result.errors.length} GraphQL error(s)`);
       }
       if (!("data" in result)) {
         throw new Error("response did not contain GraphQL data");
@@ -249,6 +260,9 @@ export class StreetEasyClient {
   public async getRentalListingDetails(
     listingID: string,
   ): Promise<RentalListingDetailsResponse> {
+    if (!LISTING_ID_RE.test(listingID)) {
+      throw new Error("listingID must be a numeric StreetEasy listing id");
+    }
     return this.request<RentalListingDetailsResponse>(
       RENTAL_LISTING_DETAILS_QUERY,
       { listingID },

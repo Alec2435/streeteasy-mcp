@@ -37,6 +37,10 @@ bounded, untrusted external data. The MCP never follows listing or media URLs.
 - Exact dependency versions plus patched transitive overrides.
 - No dependency lifecycle/install scripts in the reviewed lockfile.
 
+The MCP SDK currently brings Express and Hono as transitive dependencies for
+transports this project does not import. Their patched versions are pinned by
+`overrides`; the local production entrypoint still creates no network listener.
+
 Review `package-lock.json` and run the audit before every install:
 
 ```bash

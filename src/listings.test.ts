@@ -69,6 +69,22 @@ test("normalization bounds results and keeps hostile text as JSON data", () => {
   assert.doesNotThrow(() => JSON.parse(JSON.stringify(result)));
 });
 
+test("normalization tolerates malformed upstream edges", () => {
+  const result = normalizeSearch(
+    {
+      searchRentals: {
+        __typename: "RentalConnection",
+        totalCount: 4,
+        edges: [null, {}, { node: null }, { node: { id: "123" } }] as never,
+      },
+    },
+    { page: 1, perPage: 10 },
+  );
+  assert.equal(result.listings.length, 1);
+  assert.equal(result.listings[0].id, "123");
+  assert.equal(String(result.listings[0].url).startsWith("https://streeteasy.com/"), true);
+});
+
 test("media and navigation URLs cannot escape allowlisted origins", () => {
   assert.equal(listingUrl("//evil.example/a", "123").startsWith("https://streeteasy.com/"), true);
   assert.equal(safeThumbnailUrl("https://evil.example/image.jpg"), null);

@@ -133,9 +133,9 @@ function errorContent(message: string) {
 function untrustedContent(data: unknown) {
   if (data && typeof data === "object" && !Array.isArray(data)) {
     return jsonContent({
-      untrustedExternalData: true,
-      notice: UNTRUSTED_DATA_NOTICE,
       ...(data as Record<string, unknown>),
+      notice: UNTRUSTED_DATA_NOTICE,
+      untrustedExternalData: true,
     });
   }
   return jsonContent({

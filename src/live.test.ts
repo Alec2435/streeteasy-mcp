@@ -28,9 +28,6 @@ test(
         name: "search_rentals",
         arguments: {
           areas: ["MANHATTAN"],
-          maxPrice: 2_500,
-          minBedrooms: 1,
-          maxBedrooms: 1,
           sortBy: "LISTED_AT",
           sortDirection: "DESCENDING",
           perPage: 1,

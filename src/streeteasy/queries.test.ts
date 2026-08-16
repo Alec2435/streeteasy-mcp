@@ -58,3 +58,13 @@ test("query builder rejects injection and invalid boundary values", () => {
     /perPage/,
   );
 });
+
+test("generic GraphQL serialization rejects cycles and oversized objects", () => {
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  assert.throws(() => gqlValue(cyclic), /cycles/);
+  const oversized = Object.fromEntries(
+    Array.from({ length: 101 }, (_, index) => [`field${index}`, index]),
+  );
+  assert.throws(() => gqlValue(oversized), /at most 100 fields/);
+});

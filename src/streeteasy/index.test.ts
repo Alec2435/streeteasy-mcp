@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MAX_PENDING_REQUESTS,
+  MAX_REQUEST_BYTES,
   STREETEASY_ENDPOINT,
   StreetEasyClient,
 } from "./index";
@@ -70,6 +72,27 @@ test("client rejects oversized and malformed responses", async () => {
   await assert.rejects(() => malformed.request("query Test { ok }"), /not valid JSON/);
 });
 
+test("client bounds outbound requests and direct listing IDs", async () => {
+  let called = false;
+  const client = new StreetEasyClient({
+    fetch: async () => {
+      called = true;
+      return jsonResponse({ data: { ok: true } });
+    },
+    minRequestIntervalMs: 0,
+  });
+  await assert.rejects(
+    () => client.request(`query Test { ${"x".repeat(MAX_REQUEST_BYTES)} }`),
+    /byte limit/,
+  );
+  assert.equal(called, false);
+  await assert.rejects(
+    () => client.getRentalListingDetails("123 } mutation Evil { x"),
+    /numeric StreetEasy listing id/,
+  );
+  assert.equal(called, false);
+});
+
 test("client aborts slow requests", async () => {
   const fetchMock: typeof fetch = async (_input, init) => {
     await new Promise<void>((_resolve, reject) => {
@@ -85,4 +108,21 @@ test("client aborts slow requests", async () => {
     minRequestIntervalMs: 0,
   });
   await assert.rejects(() => client.request("query Test { ok }"), /timed out/);
+});
+
+test("client bounds the serialized request queue", async () => {
+  const client = new StreetEasyClient({
+    fetch: async () => jsonResponse({ data: { ok: true } }),
+    minRequestIntervalMs: 0,
+  });
+  const total = MAX_PENDING_REQUESTS + 6;
+  const results = await Promise.allSettled(
+    Array.from({ length: total }, () => client.request("query Test { ok }")),
+  );
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, MAX_PENDING_REQUESTS);
+  const rejected = results.filter((result) => result.status === "rejected");
+  assert.equal(rejected.length, total - MAX_PENDING_REQUESTS);
+  for (const result of rejected) {
+    if (result.status === "rejected") assert.match(String(result.reason), /queue is full/);
+  }
 });
