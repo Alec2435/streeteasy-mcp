@@ -1,8 +1,8 @@
 {
   "name": "streeteasy-mcp",
   "version": "0.1.0",
-  "description": "Remote MCP server wrapping the StreetEasy GraphQL API for rental search and listing details",
-  "main": "dist/server.js",
+  "description": "Local stdio MCP server wrapping the StreetEasy GraphQL API for rental search and listing details",
+  "main": "dist/stdio.js",
   "bin": {
     "streeteasy-mcp": "dist/stdio.js"
   },
@@ -11,24 +11,27 @@
   },
   "scripts": {
     "build": "tsc",
-    "start": "node dist/server.js",
+    "start": "node dist/stdio.js",
     "start:stdio": "node dist/stdio.js",
-    "dev": "tsc && node dist/server.js"
+    "dev": "tsc --watch",
+    "test": "npm run build && node --test dist/**/*.test.js",
+    "test:live": "STREETEASY_LIVE_TEST=1 npm test",
+    "security:audit": "npm audit --audit-level=low"
   },
   "license": "MIT",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "express": "^5.2.1",
-    "graphql": "^16.8.1",
-    "graphql-request": "^5.2.0",
-    "http-proxy-agent": "^7.0.2",
-    "https-proxy-agent": "^7.0.6",
-    "uuid": "^11.1.0",
-    "zod": "^3.25.76"
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "zod": "3.25.76"
+  },
+  "overrides": {
+    "@hono/node-server": "1.19.15",
+    "body-parser": "2.3.0",
+    "fast-uri": "3.1.5",
+    "hono": "4.12.34",
+    "ip-address": "10.3.1"
   },
   "devDependencies": {
-    "@types/express": "^5.0.0",
-    "@types/node": "^20.11.24",
-    "typescript": "^5.5.0"
+    "@types/node": "20.19.24",
+    "typescript": "5.9.3"
   }
 }

@@ -1,139 +1,128 @@
-import { GraphQLClient } from "graphql-request";
-import { DocumentNode } from "graphql";
-import { HttpsProxyAgent } from "https-proxy-agent";
-import { HttpProxyAgent } from "http-proxy-agent";
-import type { Agent } from "http";
-import {
+import { randomUUID } from "node:crypto";
+import type {
   QueryResponse,
   Variables,
   SearchRentalsInput,
   SearchRentalsResponse,
   RentalListingDetailsResponse,
-  RentalListingDetailsVariables,
 } from "./types";
 import {
   buildSearchRentalsQuery,
   RENTAL_LISTING_DETAILS_QUERY,
 } from "./queries";
-import { v4 as uuidv4 } from "uuid";
+
+export const STREETEASY_ENDPOINT = "https://api-v6.streeteasy.com/";
+export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+export const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MIN_REQUEST_INTERVAL_MS = 250;
+
+type FetchImplementation = typeof globalThis.fetch;
 
 export interface StreetEasyConfig {
-  endpoint?: string;
-  /**
-   * Optional HTTP/HTTPS proxy to route all requests through, e.g.
-   * `"http://user:pass@host:port"`. When omitted, the client falls back to the
-   * `STREETEASY_PROXY`, `HTTPS_PROXY`/`https_proxy`, or `ALL_PROXY`/`all_proxy`
-   * environment variables (in that order). Pass an empty string (`""`) to
-   * force a direct connection and ignore those environment variables.
-   *
-   * StreetEasy blocks datacenter/cloud IPs (PerimeterX), so a residential proxy
-   * is what lets a hosted deployment reach the API.
-   */
-  proxy?: string;
-  /**
-   * How many times to retry a request that comes back as a PerimeterX bot
-   * challenge (HTTP 403). Rotating residential proxies hand out a fresh IP per
-   * connection, so a retry usually lands on a clean IP. Only applied when a
-   * proxy is configured; defaults to 3 in that case, 0 otherwise.
-   */
-  maxRetries?: number;
-}
-
-/** Detect StreetEasy's PerimeterX bot-challenge responses (worth retrying). */
-function isBotChallenge(message: string): boolean {
-  return /Code:\s*403|PerimeterX|px-cloud\.net|captcha|_px/i.test(message);
+  /** Fetch implementation used by tests; production always targets the fixed endpoint. */
+  fetch?: FetchImplementation;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+  minRequestIntervalMs?: number;
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Resolve a proxy URL from the environment, mirroring the precedence used by
- * curl and most HTTP clients.
- */
-function resolveEnvProxy(): string | undefined {
-  return (
-    process.env.STREETEASY_PROXY ||
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy ||
-    process.env.ALL_PROXY ||
-    process.env.all_proxy ||
-    undefined
-  );
+function assertPositive(value: number, name: string): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive finite number`);
+  }
+  return value;
 }
 
-/**
- * Build a `node-fetch` `agent` selector that tunnels requests through the given
- * proxy. HTTPS targets are tunnelled via an HTTP `CONNECT` (`HttpsProxyAgent`);
- * plain HTTP targets use `HttpProxyAgent`. The agents are created once and
- * reused for every request.
- */
-function createProxyAgent(proxyUrl: string): (parsedUrl: URL) => Agent {
-  const httpsAgent = new HttpsProxyAgent(proxyUrl);
-  const httpAgent = new HttpProxyAgent(proxyUrl);
-  return (parsedUrl: URL): Agent =>
-    parsedUrl.protocol === "http:" ? httpAgent : httpsAgent;
+function assertNonNegative(value: number, name: string): number {
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative finite number`);
+  }
+  return value;
 }
 
-// `graphql-request` does not re-export `RequestConfig`, so derive it from the
-// `GraphQLClient` constructor signature. `agent` is a `node-fetch` option that
-// is not part of the DOM `RequestInit` the type is built from, so add it here.
-type GraphQLRequestConfig = NonNullable<
-  ConstructorParameters<typeof GraphQLClient>[1]
-> & {
-  agent?: (parsedUrl: URL) => Agent;
-};
+async function readResponseBody(
+  response: Response,
+  maxResponseBytes: number,
+): Promise<string> {
+  const contentLength = response.headers.get("content-length");
+  if (contentLength !== null) {
+    const parsedLength = Number(contentLength);
+    if (Number.isFinite(parsedLength) && parsedLength > maxResponseBytes) {
+      throw new Error(
+        `StreetEasy response exceeds the ${maxResponseBytes}-byte limit`,
+      );
+    }
+  }
+
+  if (!response.body) {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxResponseBytes) {
+      throw new Error(
+        `StreetEasy response exceeds the ${maxResponseBytes}-byte limit`,
+      );
+    }
+    return text;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxResponseBytes) {
+        await reader.cancel();
+        throw new Error(
+          `StreetEasy response exceeds the ${maxResponseBytes}-byte limit`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
 
 export class StreetEasyClient {
-  private readonly client: GraphQLClient;
-  private readonly endpoint: string = "https://api-v6.streeteasy.com/";
-  /** The proxy URL in effect for this client, if any. */
-  public readonly proxy?: string;
-  private readonly maxRetries: number;
+  private readonly fetch: FetchImplementation;
+  private readonly timeoutMs: number;
+  private readonly maxResponseBytes: number;
+  private readonly minRequestIntervalMs: number;
+  private lastRequestStartedAt = 0;
+  private requestTail: Promise<void> = Promise.resolve();
 
   constructor(config: StreetEasyConfig = {}) {
-    this.proxy = config.proxy ?? resolveEnvProxy();
-    // Retrying only helps when a rotating proxy gives us a fresh IP each try.
-    this.maxRetries = config.maxRetries ?? (this.proxy ? 3 : 0);
-
-    const requestConfig: GraphQLRequestConfig = {
-      headers: {
-        Host: "api-v6.streeteasy.com",
-        Connection: "keep-alive",
-        "Sec-Ch-Ua-Platform": '"macOS"',
-        "X-Forwarded-Proto": "https",
-        "Sec-Ch-Ua": '"Chromium";v="133", "Not(A:Brand";v="99"',
-        "Sec-Ch-Ua-Mobile": "?0",
-        "App-Version": "1.0.0",
-        "User-Agent":
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-        Accept: "application/json",
-        "Apollographql-Client-Version":
-          "version  50bef71ef923e981bdcb7c781851c3bfdb12a0c1",
-        "Apollographql-Client-Name": "srp-frontend-service",
-        Os: "web",
-        Dnt: "1",
-        Origin: "https://streeteasy.com",
-        "Sec-Fetch-Site": "same-site",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Dest": "empty",
-        Referer: "https://streeteasy.com/",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Content-Type": "application/json",
-      },
-    };
-
-    // `graphql-request` spreads any extra request-config keys straight into the
-    // `node-fetch` init, and `node-fetch` honours the `agent` option — so this
-    // is all that's needed to route GraphQL traffic through the proxy.
-    if (this.proxy) {
-      requestConfig.agent = createProxyAgent(this.proxy);
+    const fetchImplementation =
+      config.fetch ?? globalThis.fetch?.bind(globalThis);
+    if (!fetchImplementation) {
+      throw new Error("Node.js 20 or a fetch implementation is required");
     }
-
-    this.client = new GraphQLClient(
-      config.endpoint || this.endpoint,
-      requestConfig,
+    this.fetch = fetchImplementation;
+    this.timeoutMs = assertPositive(
+      config.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      "timeoutMs",
+    );
+    this.maxResponseBytes = assertPositive(
+      config.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
+      "maxResponseBytes",
+    );
+    this.minRequestIntervalMs = assertNonNegative(
+      config.minRequestIntervalMs ?? DEFAULT_MIN_REQUEST_INTERVAL_MS,
+      "minRequestIntervalMs",
     );
   }
 
@@ -144,23 +133,85 @@ export class StreetEasyClient {
    * @returns The query result
    */
   public async request<TData>(
-    document: string | DocumentNode,
+    document: string,
     variables?: Variables,
   ): Promise<TData> {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await this.client.request<TData>(document, variables);
-      } catch (error) {
-        const message =
-          error instanceof Error ? error.message : String(error);
-        // A PerimeterX 403 is IP-reputation based, so retry through the
-        // (rotating) proxy for a fresh exit IP before giving up.
-        if (attempt < this.maxRetries && isBotChallenge(message)) {
-          await sleep(250 * (attempt + 1));
-          continue;
-        }
-        throw new Error(`StreetEasy GraphQL Error: ${message}`);
+    let release!: () => void;
+    const previous = this.requestTail;
+    this.requestTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    await previous;
+    try {
+      const elapsed = Date.now() - this.lastRequestStartedAt;
+      const delay = this.minRequestIntervalMs - elapsed;
+      if (delay > 0) await sleep(delay);
+      this.lastRequestStartedAt = Date.now();
+      return await this.performRequest<TData>(document, variables);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`StreetEasy GraphQL Error: ${message}`);
+    } finally {
+      release();
+    }
+  }
+
+  private async performRequest<TData>(
+    document: string,
+    variables?: Variables,
+  ): Promise<TData> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    const payload =
+      variables === undefined
+        ? { query: document }
+        : { query: document, variables };
+
+    try {
+      const response = await this.fetch(STREETEASY_ENDPOINT, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "User-Agent": "streeteasy-mcp/0.1.0 (local stdio)",
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      const body = await readResponseBody(response, this.maxResponseBytes);
+      if (!response.ok) {
+        throw new Error(
+          `HTTP ${response.status}: ${body.slice(0, 512) || response.statusText}`,
+        );
       }
+
+      let result: QueryResponse<TData>;
+      try {
+        result = JSON.parse(body) as QueryResponse<TData>;
+      } catch {
+        throw new Error("response was not valid JSON");
+      }
+      if (!result || typeof result !== "object") {
+        throw new Error("response was not a GraphQL object");
+      }
+      if (result.errors && result.errors.length > 0) {
+        throw new Error(result.errors.map((error) => error.message).join("; "));
+      }
+      if (!("data" in result)) {
+        throw new Error("response did not contain GraphQL data");
+      }
+      return result.data;
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new Error(`request timed out after ${this.timeoutMs}ms`);
+      }
+      throw new Error(
+        `request failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
@@ -183,7 +234,7 @@ export class StreetEasyClient {
     const inputWithDefaults = {
       ...input,
       adStrategy: input.adStrategy || "NONE",
-      userSearchToken: input.userSearchToken || uuidv4(),
+      userSearchToken: input.userSearchToken || randomUUID(),
     };
 
     const query = buildSearchRentalsQuery(inputWithDefaults);
@@ -202,23 +253,6 @@ export class StreetEasyClient {
       RENTAL_LISTING_DETAILS_QUERY,
       { listingID },
     );
-  }
-}
-
-/** Resolve the proxy URL the client would use from the environment, if any. */
-export function resolveProxyFromEnv(): string | undefined {
-  return resolveEnvProxy();
-}
-
-/** Mask any credentials in a proxy URL so it is safe to log. */
-export function redactProxyUrl(proxyUrl: string): string {
-  try {
-    const u = new URL(proxyUrl);
-    if (u.username) u.username = "***";
-    if (u.password) u.password = "***";
-    return u.toString();
-  } catch {
-    return proxyUrl;
   }
 }
 

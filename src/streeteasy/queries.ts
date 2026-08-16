@@ -1,4 +1,4 @@
-import type { Amenity } from "./constants";
+import { Amenities, Areas, type Amenity } from "./constants";
 import type {
   SearchRentalsInput,
   SearchFilters,
@@ -61,6 +61,74 @@ fragment RentalListingDigestForSearchResults on SearchRentalListing {
 `;
 
 const ENUM_RE = /^[A-Z_][A-Z0-9_]*$/;
+const GRAPHQL_NAME_RE = /^[_A-Za-z][_0-9A-Za-z]*$/;
+const MAX_GQL_STRING_LENGTH = 8_192;
+const MAX_GQL_ARRAY_LENGTH = 100;
+const MAX_AREA_COUNT = 50;
+const MAX_AMENITY_COUNT = 50;
+const MAX_PAGE = 100_000;
+const MAX_PER_PAGE = 100;
+const MAX_RANGE_VALUE = 10_000_000;
+const MAX_DATE_LENGTH = 64;
+
+const VALID_AREA_CODES = new Set<number>(Object.values(Areas));
+const VALID_AMENITIES = new Set<string>(Object.values(Amenities));
+const VALID_SORT_ATTRIBUTES = new Set<string>([
+  "RECOMMENDED",
+  "LISTED_AT",
+  "PRICE",
+  "SQFT",
+]);
+const VALID_SORT_DIRECTIONS = new Set<string>(["ASCENDING", "DESCENDING"]);
+
+function assertBoundedString(value: unknown, label: string, max = MAX_GQL_STRING_LENGTH): string {
+  if (typeof value !== "string" || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error(`${label} must be a bounded string without control characters`);
+  }
+  return value;
+}
+
+function assertFiniteNonnegativeNumber(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > MAX_RANGE_VALUE) {
+    throw new Error(`${label} must be a finite non-negative number`);
+  }
+  return value;
+}
+
+function assertInteger(value: unknown, label: string, max: number): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > max) {
+    throw new Error(`${label} must be a positive integer no greater than ${max}`);
+  }
+  return value as number;
+}
+
+function assertEnum(value: unknown, label: string, allowed: ReadonlySet<string>): string {
+  if (typeof value !== "string" || !ENUM_RE.test(value) || !allowed.has(value)) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return value;
+}
+
+function assertRange(value: NumberRange, label: string, integer = false): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const lower = value.lowerBound;
+  const upper = value.upperBound;
+  if (lower !== null && lower !== undefined) assertFiniteNonnegativeNumber(lower, `${label}.lowerBound`);
+  if (upper !== null && upper !== undefined) assertFiniteNonnegativeNumber(upper, `${label}.upperBound`);
+  if (integer) {
+    if (lower !== null && lower !== undefined && !Number.isSafeInteger(lower)) {
+      throw new Error(`${label}.lowerBound must be an integer`);
+    }
+    if (upper !== null && upper !== undefined && !Number.isSafeInteger(upper)) {
+      throw new Error(`${label}.upperBound must be an integer`);
+    }
+  }
+  if (lower !== null && lower !== undefined && upper !== null && upper !== undefined && lower > upper) {
+    throw new Error(`${label}.lowerBound cannot exceed ${label}.upperBound`);
+  }
+}
 
 /**
  * Serialize a JavaScript value as a GraphQL literal.
@@ -80,9 +148,13 @@ export function gqlValue(value: unknown, opts: { enum?: boolean } = {}): string 
   }
   if (typeof value === "boolean") return value ? "true" : "false";
   if (Array.isArray(value)) {
+    if (value.length > MAX_GQL_ARRAY_LENGTH) {
+      throw new Error(`GraphQL arrays may contain at most ${MAX_GQL_ARRAY_LENGTH} values`);
+    }
     return `[${value.map((v) => gqlValue(v, opts)).join(", ")}]`;
   }
   if (typeof value === "string") {
+    assertBoundedString(value, "GraphQL string");
     if (opts.enum) {
       if (!ENUM_RE.test(value)) {
         throw new Error(
@@ -95,10 +167,15 @@ export function gqlValue(value: unknown, opts: { enum?: boolean } = {}): string 
     return JSON.stringify(value);
   }
   if (typeof value === "object") {
-    // Generic object → not used directly; callers should use the typed helpers
+    if (value === null || Array.isArray(value)) {
+      throw new Error("GraphQL object must be a non-null record");
+    }
     const entries = Object.entries(value as Record<string, unknown>)
       .filter(([, v]) => v !== undefined)
-      .map(([k, v]) => `${k}: ${gqlValue(v)}`);
+      .map(([k, v]) => {
+        if (!GRAPHQL_NAME_RE.test(k)) throw new Error(`Invalid GraphQL field name: ${k}`);
+        return `${k}: ${gqlValue(v)}`;
+      });
     return `{ ${entries.join(", ")} }`;
   }
   throw new Error(`Unsupported type for GraphQL serialization: ${typeof value}`);
@@ -106,30 +183,66 @@ export function gqlValue(value: unknown, opts: { enum?: boolean } = {}): string 
 
 function gqlNumberRange(r: NumberRange | undefined): string | null {
   if (!r) return null;
+  assertRange(r, "number range");
   return `{ lowerBound: ${gqlValue(r.lowerBound)}, upperBound: ${gqlValue(r.upperBound)} }`;
 }
 
 function gqlAvailable(a: Available | undefined): string | null {
   if (!a) return null;
+  if (!a || typeof a !== "object" || Array.isArray(a)) {
+    throw new Error("available must be an object");
+  }
+  const start = a.startDate;
+  const end = a.endDate;
+  if ((start === null) === (end === null)) {
+    throw new Error("available must specify exactly one date bound");
+  }
+  if (start !== null) assertBoundedString(start, "available.startDate", MAX_DATE_LENGTH);
+  if (end !== null) assertBoundedString(end, "available.endDate", MAX_DATE_LENGTH);
   return `{ startDate: ${gqlValue(a.startDate)}, endDate: ${gqlValue(a.endDate)} }`;
 }
 
 function gqlFilters(f: SearchFilters): string {
+  if (!f || typeof f !== "object" || Array.isArray(f)) {
+    throw new Error("filters must be an object");
+  }
   const parts: string[] = [];
-  if (f.areas !== undefined) parts.push(`areas: [${f.areas.join(", ")}]`);
+  if (f.areas !== undefined) {
+    if (!Array.isArray(f.areas) || f.areas.length > MAX_AREA_COUNT) {
+      throw new Error(`filters.areas may contain at most ${MAX_AREA_COUNT} values`);
+    }
+    const areas = f.areas.map((area, index) => {
+      if (!Number.isSafeInteger(area) || !VALID_AREA_CODES.has(area as number)) {
+        throw new Error(`filters.areas[${index}] is not a valid StreetEasy area code`);
+      }
+      return String(area);
+    });
+    parts.push(`areas: [${areas.join(", ")}]`);
+  }
   if (f.rentalStatus !== undefined) {
-    parts.push(`rentalStatus: ${gqlValue(f.rentalStatus, { enum: true })}`);
+    parts.push(`rentalStatus: ${assertEnum(f.rentalStatus, "rental status", new Set(["ACTIVE"]))}`);
   }
   if (f.price !== undefined) parts.push(`price: ${gqlNumberRange(f.price)}`);
-  if (f.bedrooms !== undefined) parts.push(`bedrooms: ${gqlNumberRange(f.bedrooms)}`);
+  if (f.bedrooms !== undefined) {
+    assertRange(f.bedrooms, "bedrooms", true);
+    parts.push(`bedrooms: ${gqlNumberRange(f.bedrooms)}`);
+  }
   if (f.bathrooms !== undefined) parts.push(`bathrooms: ${gqlNumberRange(f.bathrooms)}`);
   if (f.amenities !== undefined) {
-    const list = (f.amenities as Amenity[]).map((a) => gqlValue(a, { enum: true })).join(", ");
+    if (!Array.isArray(f.amenities) || f.amenities.length > MAX_AMENITY_COUNT) {
+      throw new Error(`filters.amenities may contain at most ${MAX_AMENITY_COUNT} values`);
+    }
+    const list = (f.amenities as Amenity[])
+      .map((a, index) => assertEnum(a, `filters.amenities[${index}]`, VALID_AMENITIES))
+      .join(", ");
     parts.push(`amenities: [${list}]`);
   }
   if (f.optionalAmenities !== undefined) {
+    if (!Array.isArray(f.optionalAmenities) || f.optionalAmenities.length > MAX_AMENITY_COUNT) {
+      throw new Error(`filters.optionalAmenities may contain at most ${MAX_AMENITY_COUNT} values`);
+    }
     const list = (f.optionalAmenities as Amenity[])
-      .map((a) => gqlValue(a, { enum: true }))
+      .map((a, index) => assertEnum(a, `filters.optionalAmenities[${index}]`, VALID_AMENITIES))
       .join(", ");
     parts.push(`optionalAmenities: [${list}]`);
   }
@@ -139,7 +252,10 @@ function gqlFilters(f: SearchFilters): string {
 }
 
 function gqlSorting(s: Sorting): string {
-  return `{ attribute: ${gqlValue(s.attribute, { enum: true })}, direction: ${gqlValue(s.direction, { enum: true })} }`;
+  if (!s || typeof s !== "object" || Array.isArray(s)) throw new Error("sorting must be an object");
+  const attribute = assertEnum(s.attribute, "sorting attribute", VALID_SORT_ATTRIBUTES);
+  const direction = assertEnum(s.direction, "sorting direction", VALID_SORT_DIRECTIONS);
+  return `{ attribute: ${attribute}, direction: ${direction} }`;
 }
 
 /**
@@ -154,6 +270,9 @@ function gqlSorting(s: Sorting): string {
 export function buildSearchRentalsQuery(
   input: SearchRentalsInput & { adStrategy: string; userSearchToken: string },
 ): string {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("search input must be an object");
+  }
   const sorting: Sorting = input.sorting ?? {
     attribute: "RECOMMENDED",
     direction: "DESCENDING",
@@ -162,11 +281,15 @@ export function buildSearchRentalsQuery(
   const inputParts: string[] = [
     `sorting: ${gqlSorting(sorting)}`,
     `filters: ${gqlFilters(input.filters)}`,
-    `adStrategy: ${gqlValue(input.adStrategy, { enum: true })}`,
-    `userSearchToken: ${gqlValue(input.userSearchToken)}`,
+    `adStrategy: ${assertEnum(input.adStrategy, "ad strategy", new Set(["NONE"]))}`,
+    `userSearchToken: ${gqlValue(assertBoundedString(input.userSearchToken, "userSearchToken", 128))}`,
   ];
-  if (input.perPage !== undefined) inputParts.push(`perPage: ${gqlValue(input.perPage)}`);
-  if (input.page !== undefined) inputParts.push(`page: ${gqlValue(input.page)}`);
+  if (input.perPage !== undefined) {
+    inputParts.push(`perPage: ${assertInteger(input.perPage, "perPage", MAX_PER_PAGE)}`);
+  }
+  if (input.page !== undefined) {
+    inputParts.push(`page: ${assertInteger(input.page, "page", MAX_PAGE)}`);
+  }
 
   const inputLiteral = `{ ${inputParts.join(", ")} }`;
 

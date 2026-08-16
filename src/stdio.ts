@@ -1,6 +1,5 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { buildServer } from "./mcp";
-import { resolveProxyFromEnv, redactProxyUrl } from "./streeteasy/index";
 
 /**
  * Local stdio entry point. Run this from a residential IP (e.g. your machine)
@@ -8,9 +7,9 @@ import { resolveProxyFromEnv, redactProxyUrl } from "./streeteasy/index";
  *
  *   claude mcp add streeteasy -- node /abs/path/to/dist/stdio.js
  *
- * StreetEasy's API is behind PerimeterX bot-detection that blocks cloud/
- * datacenter IPs, so the HTTP deployment can't reach it — but a local stdio
- * server running from a normal residential connection works.
+ * The local process talks directly to StreetEasy from the user's residential
+ * connection. There is intentionally no HTTP listener, OAuth flow, proxy
+ * setting, or configurable upstream endpoint in this build.
  *
  * NOTE: never write to stdout here — stdout is the JSON-RPC channel. Use
  * stderr for diagnostics.
@@ -19,12 +18,7 @@ async function main(): Promise<void> {
   const server = buildServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  const proxy = resolveProxyFromEnv();
-  process.stderr.write(
-    `streeteasy-mcp (stdio) ready${
-      proxy ? ` — proxy: ${redactProxyUrl(proxy)}` : " — direct (no proxy)"
-    }\n`,
-  );
+  process.stderr.write("streeteasy-mcp (local stdio) ready — direct\n");
 }
 
 main().catch((err) => {
