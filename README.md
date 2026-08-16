@@ -35,7 +35,8 @@ bounded, untrusted external data. The MCP never follows listing or media URLs.
 - Strict input validation and bounded output normalization.
 - Allowlisted generated media/link origins.
 - Exact dependency versions plus patched transitive overrides.
-- No dependency lifecycle/install scripts in the reviewed lockfile.
+- The reviewed lockfile flags no package with an install script; installs still
+  require `npm ci --ignore-scripts` so lifecycle scripts cannot run.
 
 The MCP SDK currently brings Express and Hono as transitive dependencies for
 transports this project does not import. Their patched versions are pinned by
