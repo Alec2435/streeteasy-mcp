@@ -74,9 +74,10 @@ test("external result text is clearly marked untrusted", async () => {
       name: "get_rental_details",
       arguments: { listingId: "123" },
     });
-    const block = result.content[0];
+    const content = result.content as Array<{ type: string; text?: string }>;
+    const block = content[0];
     assert.equal(block.type, "text");
-    if (block.type === "text") {
+    if (block.type === "text" && block.text !== undefined) {
       const parsed = JSON.parse(block.text);
       assert.equal(parsed.untrustedExternalData, true);
       assert.match(parsed.notice, /untrusted data/i);

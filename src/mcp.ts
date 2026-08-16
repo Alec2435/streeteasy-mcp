@@ -36,14 +36,15 @@ export interface StreetEasyClientLike {
   getRentalListingDetails(listingId: string): Promise<RentalListingDetailsResponse>;
 }
 
-const boundedText = (max = MAX_TEXT_LENGTH) =>
+const boundedText = (max = MAX_TEXT_LENGTH, min = 0) =>
   z
     .string()
+    .min(min)
     .max(max)
     .refine((value) => !CONTROL_CHAR_RE.test(value), "must not contain control characters");
 const nonnegativeNumber = (max: number) => z.number().finite().min(0).max(max);
 const nonnegativeInteger = (max: number) => z.number().finite().int().min(0).max(max);
-const areaInput = z.union([boundedText(64).min(1), z.number().finite().int().min(0)]);
+const areaInput = z.union([boundedText(64, 1), z.number().finite().int().min(0)]);
 
 const searchRentalsShape = {
   areas: z.array(areaInput).max(MAX_AREA_INPUTS).optional(),

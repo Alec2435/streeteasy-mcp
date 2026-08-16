@@ -122,7 +122,7 @@ export function photoUrl(
   // cannot escape Zillow's fixed CDN origin or add query parameters.
   const url = `${PHOTO_CDN}/${encodeURIComponent(cleanKey)}-${sfx}.jpg`;
   try {
-    return new URL(url).origin === PHOTO_CDN ? url : null;
+    return new URL(url).origin === new URL(PHOTO_CDN).origin ? url : null;
   } catch {
     return null;
   }

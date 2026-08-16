@@ -14,7 +14,7 @@
     "start": "node dist/stdio.js",
     "start:stdio": "node dist/stdio.js",
     "dev": "tsc --watch",
-    "test": "npm run build && node --test dist/**/*.test.js",
+    "test": "npm run build && node --test dist/*.test.js dist/streeteasy/*.test.js",
     "test:live": "STREETEASY_LIVE_TEST=1 npm test",
     "security:audit": "npm audit --audit-level=low"
   },
